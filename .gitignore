@@ -82,6 +82,7 @@ desktop.ini
 # VS Code
 .vscode/
 !.vscode/extensions.json
+!.vscode/settings.json
 
 # JetBrains IDEs
 .idea/
