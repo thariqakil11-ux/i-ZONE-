@@ -3,6 +3,9 @@ import faiss
 import numpy as np
 import requests
 
+OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+_session = requests.Session()
+
 chunks_store = []
 index = None
 already_indexed = False
@@ -18,7 +21,7 @@ def extract_text(pdf_path):
 
 
 # -------- CHUNKING --------
-def chunk_text(text, chunk_size=1000):
+def chunk_text(text, chunk_size=1500):
     chunks = [text[i:i+chunk_size] for i in range(0, len(text), chunk_size)]
     return chunks
 
@@ -56,15 +59,35 @@ def dedupe_chunks(chunks):
     return unique
 
 
-def create_batches(chunks, batch_size=4):
+def create_batches(chunks, batch_size=6):
     return [chunks[i:i+batch_size] for i in range(0, len(chunks), batch_size)]
+
+
+def select_high_signal_chunks(chunks, max_chunks=24):
+    """Combine structural sampling with semantic hits for large 30-50+ page PDFs."""
+    if len(chunks) <= max_chunks:
+        return chunks
+
+    structural = select_chunks(chunks)
+    semantic = []
+    if index is not None and chunks_store:
+        try:
+            semantic = search(
+                "risks penalties deadlines SLA termination payment scope",
+                top_k=min(6, len(chunks_store)),
+            )
+        except Exception:
+            semantic = []
+
+    combined = dedupe_chunks(structural + semantic)
+    return combined[:max_chunks]
 
 
 # -------- OLLAMA EMBEDDINGS --------
 def get_embedding(text):
     try:
-        response = requests.post(
-            "http://localhost:11434/api/embeddings",
+        response = _session.post(
+            f"{OLLAMA_BASE_URL}/api/embeddings",
             json={
                 "model": "nomic-embed-text",
                 "prompt": text
@@ -77,6 +100,29 @@ def get_embedding(text):
         return [0.0] * 768  # fallback
 
 
+def get_embeddings_batch(texts):
+    """Embed all chunks in a single Ollama /api/embed request when supported."""
+    if not texts:
+        return []
+    try:
+        response = _session.post(
+            f"{OLLAMA_BASE_URL}/api/embed",
+            json={
+                "model": "nomic-embed-text",
+                "input": texts,
+                "keep_alive": 0
+            },
+            timeout=60
+        )
+        response.raise_for_status()
+        embeddings = response.json().get("embeddings")
+        if embeddings and len(embeddings) == len(texts):
+            return embeddings
+    except Exception as e:
+        print(f"[WARN] Batch embed fallback to sequential: {e}")
+    return [get_embedding(t) for t in texts]
+
+
 # -------- CREATE INDEX --------
 def create_index(chunks):
     global index, chunks_store, already_indexed
@@ -86,12 +132,7 @@ def create_index(chunks):
         return
 
     chunks_store = chunks
-    embeddings = []
-
-    for i, chunk in enumerate(chunks):
-        print(f"Processing chunk {i+1}/{len(chunks)}")
-        emb = get_embedding(chunk)
-        embeddings.append(emb)
+    embeddings = get_embeddings_batch(chunks)
 
     embeddings = np.array(embeddings).astype("float32")
 
@@ -154,26 +195,29 @@ def extract_sections(text):
 
 # -------- OLLAMA LLM --------
 def get_model(task):
-    if task == "extract":
-        return "gemma2:2b"
-    elif task == "final":
-        return "llama3.2:3b"
-    elif task == "validate":
-        return "llama3.2:3b"
+    # Use ultra-lightweight gemma3:1b (~815 MB) to keep RAM usage minimal on 8 GB systems
+    if task in ("extract", "final", "validate"):
+        return "gemma3:1b"
 
-    return "llama3.2:3b"
+    return "gemma3:1b"
 
 
-def ask_ollama(prompt, model="llama3.2:3b"):
+def ask_ollama(prompt, model="gemma3:1b", num_predict=240):
     try:
-        response = requests.post(
-            "http://localhost:11434/api/generate",
+        response = _session.post(
+            f"{OLLAMA_BASE_URL}/api/generate",
             json={
                 "model": model,
                 "prompt": prompt,
-                "stream": False
+                "stream": False,
+                "keep_alive": "15s",
+                "options": {
+                    "num_predict": num_predict,
+                    "num_ctx": 1536,
+                    "temperature": 0.0
+                }
             },
-            timeout=120
+            timeout=300
         )
         response.raise_for_status()
 
@@ -186,10 +230,11 @@ def ask_ollama(prompt, model="llama3.2:3b"):
 
 def safe_ask(prompt, task):
     model = get_model(task)
-    result = ask_ollama(prompt, model)
+    num_predict = 300 if task == "extract" else 340
+    result = ask_ollama(prompt, model, num_predict=num_predict)
 
-    if "Error" in result:
-        print("[FALLBACK] Switching to gemma")
-        return ask_ollama(prompt, "gemma2:2b")
+    if "Error" in result and model != "gemma2:2b":
+        print("[FALLBACK] Switching to gemma2:2b")
+        return ask_ollama(prompt, "gemma2:2b", num_predict=num_predict)
 
     return result

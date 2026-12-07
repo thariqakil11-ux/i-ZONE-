@@ -1,11 +1,18 @@
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi import FastAPI, UploadFile, File
+from fastapi import BackgroundTasks, FastAPI, File, Form, UploadFile
+from fastapi.responses import JSONResponse
+import os
 import shutil
 import time
 import sqlite3
 import json
+import uuid
 from datetime import datetime
-from utils import extract_text, chunk_text, create_index, search, ask_ollama, extract_sections, chunks_store, reset_index, create_batches, get_model, safe_ask, select_chunks, dedupe_chunks
+from utils import (
+    extract_text, chunk_text, create_index, search, ask_ollama,
+    extract_sections, chunks_store, reset_index, create_batches,
+    get_model, safe_ask, select_chunks, dedupe_chunks, select_high_signal_chunks
+)
 
 app = FastAPI()
 
@@ -20,11 +27,12 @@ processing_status = {
     "status": "idle",     # idle / processing / done / error
     "step": "",           # current step description
     "current": 0,
-        "total": 0,
+    "total": 0,
     "message": ""
 }
 
 logs = []
+jobs = {}
 
 app.add_middleware(
     CORSMiddleware,
@@ -67,26 +75,38 @@ def save_to_db(filename, total_batches, total_chunks, batch_summaries, final_rep
 init_db()
 
 
+def _is_pdf(file: UploadFile) -> bool:
+    return bool(file.filename and file.filename.lower().endswith(".pdf"))
+
+
 # -------- UPLOAD & PROCESS PDF --------
 @app.post("/upload")
 async def upload_pdf(file: UploadFile = File(...)):
-    file_path = f"temp_{file.filename}"
+    if not _is_pdf(file):
+        return JSONResponse({"error": "Only .pdf files are supported."}, status_code=400)
 
-    with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    file_path = f"temp_{os.path.basename(file.filename or 'upload.pdf')}"
 
-    text = extract_text(file_path)
-
-    if len(text.strip()) < 100:
-        return {"error": "Text extraction failed (maybe scanned PDF)"}
-
-    chunks = chunk_text(text)
     try:
-        create_index(chunks)
-    except Exception as e:
-        return {"error": "Failed to create vector index: " + str(e)}
+        with open(file_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
 
-    return {"message": "Document processed successfully", "chunks": len(chunks)}
+        text = extract_text(file_path)
+
+        if len(text.strip()) < 100:
+            return {"error": "Text extraction failed (maybe scanned PDF)"}
+
+        chunks = chunk_text(text)
+        reset_index()
+        try:
+            create_index(chunks)
+        except Exception as e:
+            return {"error": "Failed to create vector index: " + str(e)}
+
+        return {"message": "Document processed successfully", "chunks": len(chunks)}
+    finally:
+        if os.path.exists(file_path):
+            os.remove(file_path)
 
 
 # -------- INDEX RESET --------
@@ -146,10 +166,15 @@ def search_doc(query: str):
     results = search(query, top_k=3)
 
     prompt = f"""
-    Based on the query: "{query}"
+    Answer the user's query using ONLY the document excerpts below.
+    Strict rules:
+    - Cite only facts, numbers, dates, and terms explicitly present in the excerpts.
+    - If the requested information is NOT present in the excerpts, reply clearly: "Not found in the provided document."
+    - Do NOT guess, fabricate, or map unrelated headings/IDs to the question.
 
-    Find and explain relevant parts from the document:
+    Query: "{query}"
 
+    Document Excerpts:
     {results}
     """
 
@@ -404,59 +429,93 @@ Content:
     }
 
 
-@app.post("/batch-summarize")
-def batch_summarize(file: UploadFile = File(...)):
-    """
-    🚀 Full batch pipeline in one shot:
-    Upload → Extract → Chunk → Process all batches → Generate final report.
-    """
-    global batch_data
+def _synthesize_hierarchical(summaries: list[str], job: dict) -> str:
+    """Group large batch lists into intermediate summaries so num_ctx=1536 never overflows."""
+    if len(summaries) <= 5:
+        combined_input = summaries
+    else:
+        job["step"] = "Reducing"
+        job["message"] = "Consolidating intermediate batch groups..."
+        combined_input = []
+        for idx in range(0, len(summaries), 4):
+            if job.get("cancelled"):
+                return ""
+            group = summaries[idx:idx + 4]
+            reduce_prompt = f"""
+Consolidate these batch analyses into key risks, timelines, scope, and red flags without losing specific numbers or dates:
 
-    # 1. Save & extract
-    file_path = f"temp_{file.filename}"
-    with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+{group}
+"""
+            combined_input.append(safe_ask(reduce_prompt, "final"))
 
-    text = extract_text(file_path)
-    if len(text.strip()) < 100:
-        return {"error": "Text extraction failed (scanned/image PDF?)"}
+    if job.get("cancelled"):
+        return ""
 
-    chunks = chunk_text(text)
-    batches = create_batches(chunks, batch_size=4)
+    job["step"] = "Finalizing"
+    job["message"] = "Generating audited final report..."
+    final_prompt = f"""
+You are a senior Business Analyst and strict auditor reviewing document batch analyses.
 
-    # Also build FAISS index so Analyze tab (/summarize, /extract, /search) works
+Deliver a concise, precise, decision-ready report covering:
+1. CRITICAL RISKS (High/Medium/Low with impact)
+2. TIMELINE ANALYSIS (complete or missing elements)
+3. SCOPE ANALYSIS (clear or ambiguous)
+4. RED FLAGS & INCONSISTENCIES across batches
+5. FINAL VERDICT (Low Risk / Medium Risk / High Risk)
+
+Content:
+{combined_input}
+"""
+    return safe_ask(final_prompt, "final")
+
+
+def _run_batch_job(job_id: str, filename: str, all_chunks: list[str], mode: str):
     global processing_status, logs, batch_data
-    reset_index()
-    try:
-        create_index(chunks)
-    except Exception:
-        pass  # non-fatal — batch processing continues even if indexing fails
-
-    batch_data = {
-        "batches": batches,
-        "current": 0,
-        "results": []
-    }
-
-    # 2. Process each batch with status tracking
-    logs.clear()
-    batch_results = []
+    job = jobs[job_id]
     pipeline_start = time.time()
 
-    for i, batch in enumerate(batches):
-        processing_status.update({
-            "status": "processing",
-            "step": "Processing batch",
-            "current": i + 1,
-            "total": len(batches),
-            "message": f"Processing batch {i+1}/{len(batches)}"
-        })
-        print(f"[INFO] Batch {i+1}/{len(batches)} started")
-        logs.append(f"Batch {i+1}/{len(batches)} started")
+    try:
+        selected_chunks = all_chunks
+        if mode == "fast" and len(all_chunks) > 10:
+            job["step"] = "Indexing"
+            job["message"] = "Selecting high-signal sections for Fast Executive Scan..."
+            reset_index()
+            try:
+                create_index(all_chunks)
+            except Exception:
+                pass
+            selected_chunks = select_high_signal_chunks(all_chunks, max_chunks=24)
 
-        batch_start = time.time()
-        model = get_model("extract")
-        prompt = f"""
+        batches = create_batches(selected_chunks, batch_size=3)
+        job["total_chunks"] = len(selected_chunks)
+        job["total_batches"] = len(batches)
+        job["total"] = len(batches)
+
+        batch_data = {"batches": batches, "current": 0, "results": []}
+        logs.clear()
+        batch_results = []
+
+        for i, batch in enumerate(batches):
+            if job.get("cancelled"):
+                job["status"] = "cancelled"
+                job["step"] = "Cancelled"
+                job["message"] = f"Cancelled at batch {i}/{len(batches)}"
+                processing_status.update({"status": "idle", "step": "Cancelled", "message": job["message"]})
+                return
+
+            job["step"] = "Processing batch"
+            job["current"] = i + 1
+            job["message"] = f"Processing batch {i+1}/{len(batches)}"
+            processing_status.update({
+                "status": "processing",
+                "step": "Processing batch",
+                "current": i + 1,
+                "total": len(batches),
+                "message": job["message"],
+            })
+
+            batch_start = time.time()
+            prompt = f"""
 You are a Business Analyst.
 
 Do NOT just extract. ANALYZE.
@@ -493,120 +552,150 @@ RED FLAGS:
 Content:
 {batch}
 """
-        result = safe_ask(prompt, "extract")
-        elapsed = round(time.time() - batch_start, 2)
+            result = safe_ask(prompt, "extract")
+            elapsed = round(time.time() - batch_start, 2)
 
-        structured = {"batch_id": i, "source": batch, "analysis": result}
-        batch_results.append(structured)
-        batch_data["results"].append(structured)
-        batch_data["current"] += 1
+            structured = {"batch_id": i, "source": batch, "analysis": result}
+            batch_results.append(structured)
+            batch_data["results"].append(structured)
+            batch_data["current"] += 1
 
-        log_msg = f"Batch {i+1}/{len(batches)} completed in {elapsed}s"
-        logs.append(log_msg)
-        print(f"[INFO] {log_msg}")
+            log_msg = f"Batch {i+1}/{len(batches)} completed in {elapsed}s"
+            logs.append(log_msg)
+            job["logs"].append(log_msg)
 
-    # 3. Generate final consolidated report
-    combined = [r["analysis"] for r in batch_data["results"]]
+        if job.get("cancelled"):
+            job["status"] = "cancelled"
+            job["step"] = "Cancelled"
+            job["message"] = "Cancelled before final synthesis"
+            return
 
-    processing_status.update({
+        if len(batches) == 1:
+            validated = batch_results[0]["analysis"]
+            job["logs"].append("Single-batch document — skipped redundant synthesis pass")
+        else:
+            processing_status.update({
+                "status": "processing",
+                "step": "Finalizing",
+                "message": "Generating audited final report..."
+            })
+            validated = _synthesize_hierarchical([r["analysis"] for r in batch_results], job)
+            if job.get("cancelled"):
+                job["status"] = "cancelled"
+                job["step"] = "Cancelled"
+                job["message"] = "Cancelled during final synthesis"
+                return
+
+        total_elapsed = round(time.time() - pipeline_start, 2)
+        job["logs"].append(f"Pipeline complete in {total_elapsed}s")
+
+        save_to_db(
+            filename=filename,
+            total_batches=len(batches),
+            total_chunks=len(all_chunks),
+            batch_summaries=[r["analysis"] for r in batch_results],
+            final_report=validated,
+        )
+
+        job["result"] = {
+            "filename": filename,
+            "mode": mode,
+            "total_chunks": len(all_chunks),
+            "analyzed_chunks": len(selected_chunks),
+            "total_batches": len(batches),
+            "batch_summaries": [r["analysis"] for r in batch_results],
+            "final_report": validated,
+        }
+        job["status"] = "done"
+        job["step"] = "Completed"
+        job["message"] = f"Completed in {total_elapsed}s"
+        processing_status.update({"status": "done", "step": "Completed", "message": job["message"]})
+    except Exception as exc:
+        job["status"] = "error"
+        job["step"] = "Error"
+        job["error"] = str(exc)
+        job["message"] = str(exc)
+        processing_status.update({"status": "error", "step": "Error", "message": str(exc)})
+
+
+@app.post("/batch-summarize")
+def batch_summarize(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    mode: str = Form("full"),
+):
+    """
+    Async batch pipeline:
+    Upload -> Extract -> Chunk -> Queue Background Job -> Return job_id immediately (zero HTTP timeout).
+    """
+    if not _is_pdf(file):
+        return JSONResponse({"error": "Only .pdf files are supported."}, status_code=400)
+
+    normalized_mode = "fast" if mode.lower() == "fast" else "full"
+    file_path = f"temp_{os.path.basename(file.filename or 'batch.pdf')}"
+    try:
+        with open(file_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+        text = extract_text(file_path)
+    finally:
+        if os.path.exists(file_path):
+            os.remove(file_path)
+
+    if len(text.strip()) < 100:
+        return {"error": "Text extraction failed (scanned/image PDF?)"}
+
+    chunks = chunk_text(text)
+    estimated_chunks = min(len(chunks), 24) if (normalized_mode == "fast" and len(chunks) > 10) else len(chunks)
+    estimated_batches = max(1, (estimated_chunks + 2) // 3)
+
+    job_id = uuid.uuid4().hex[:12]
+    jobs[job_id] = {
+        "job_id": job_id,
+        "filename": file.filename or "document.pdf",
+        "mode": normalized_mode,
         "status": "processing",
-        "step": "Finalizing",
-        "message": "Generating final summary..."
-    })
-    logs.append("Generating final consolidated report")
-    print("[INFO] Generating final report")
-
-    final_start = time.time()
-    final_prompt = f"""
-You are a senior Business Analyst reviewing multiple document sections.
-
-Your job is NOT to summarize.
-
-Your job is to:
-
-1. Identify CRITICAL RISKS
-2. Detect INCONSISTENCIES across batches
-3. Highlight MISSING INFORMATION
-4. Combine into DECISION-READY insights
-
-Output:
-
-CRITICAL RISKS:
-- [High] ...
-- [Medium] ...
-
-TIMELINE ANALYSIS:
-- Complete / Incomplete
-- Missing elements
-
-SCOPE ANALYSIS:
-- Clearly defined / ambiguous
-
-KEY OBSERVATIONS:
-- ...
-
-RED FLAGS:
-- ...
-
-INCONSISTENCIES:
-- Batch X says..., Batch Y missing...
-
-FINAL VERDICT:
-- Low Risk / Medium Risk / High Risk Tender
-
-Content:
-{combined}
-"""
-
-    final = safe_ask(final_prompt, "final")
-
-    # Post-validation pass — filters vague/incomplete output
-    validation_prompt = f"""
-Act as a strict auditor.
-
-Check:
-- Are risks clearly identified?
-- Are timelines fully captured?
-- Any weak or generic statements?
-- Any missing critical insight?
-
-Rewrite the report to make it:
-- precise
-- critical
-- decision-ready
-
-Content:
-{final}
-"""
-    validated = safe_ask(validation_prompt, "validate")
-    total_elapsed = round(time.time() - pipeline_start, 2)
-
-    processing_status.update({
-        "status": "done",
-        "step": "Completed",
-        "message": "All processing completed"
-    })
-    logs.append(f"Pipeline complete in {total_elapsed}s")
-    print(f"[INFO] Full batch pipeline done in {total_elapsed}s")
-
-    # Save to history DB
-    save_to_db(
-        filename=file.filename,
-        total_batches=len(batches),
-        total_chunks=len(chunks),
-        batch_summaries=[r["analysis"] for r in batch_results],
-        final_report=validated
-    )
-    print(f"[INFO] Analysis saved to history DB")
-
-    return {
-        "filename": file.filename,
+        "step": "Queued",
+        "current": 0,
+        "total": estimated_batches,
         "total_chunks": len(chunks),
-        "total_batches": len(batches),
-        "batch_summaries": [r["analysis"] for r in batch_results],
-        "insights": batch_results,
-        "final_report": validated
+        "total_batches": estimated_batches,
+        "message": "Job queued...",
+        "logs": [],
+        "result": None,
+        "error": None,
+        "cancelled": False,
     }
+
+    background_tasks.add_task(_run_batch_job, job_id, file.filename or "document.pdf", chunks, normalized_mode)
+
+    return JSONResponse(
+        {
+            "job_id": job_id,
+            "filename": file.filename or "document.pdf",
+            "mode": normalized_mode,
+            "status": "processing",
+            "total_chunks": len(chunks),
+            "total_batches": estimated_batches,
+        },
+        status_code=202,
+    )
+
+
+@app.get("/jobs/{job_id}")
+def get_job_status(job_id: str):
+    job = jobs.get(job_id)
+    if not job:
+        return JSONResponse({"error": "Job not found."}, status_code=404)
+    return job
+
+
+@app.post("/jobs/{job_id}/cancel")
+def cancel_job(job_id: str):
+    job = jobs.get(job_id)
+    if not job:
+        return JSONResponse({"error": "Job not found."}, status_code=404)
+    job["cancelled"] = True
+    return {"job_id": job_id, "status": "cancelling"}
 
 
 @app.get("/process-all")
@@ -784,14 +873,20 @@ async def compare_docs(files: list[UploadFile]):
     docs_sections = []
 
     for file in files:
-        file_path = f"temp_{file.filename}"
+        if not _is_pdf(file):
+            return JSONResponse({"error": f"Only .pdf files are supported ({file.filename})."}, status_code=400)
 
-        with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        file_path = f"temp_{os.path.basename(file.filename or 'compare.pdf')}"
+        try:
+            with open(file_path, "wb") as buffer:
+                shutil.copyfileobj(file.file, buffer)
 
-        text = extract_text(file_path)
-        sections = extract_sections(text)
-        docs_sections.append(sections)
+            text = extract_text(file_path)
+            sections = extract_sections(text)
+            docs_sections.append(sections)
+        finally:
+            if os.path.exists(file_path):
+                os.remove(file_path)
 
     if not docs_sections:
         return {"common_sections": [], "anomalies": []}
@@ -801,12 +896,14 @@ async def compare_docs(files: list[UploadFile]):
 
     all_sections = [sec for doc in docs_sections for sec in doc]
     counts = Counter(all_sections)
-    common = [sec for sec, count in counts.items() if count >= len(docs_sections) - 1]
+    min_count = len(docs_sections) if len(docs_sections) <= 2 else len(docs_sections) - 1
+    common = [sec for sec, count in counts.items() if count >= min_count]
 
     # Find anomalies
+    common_set = set(common)
     anomalies = []
     for i, sec in enumerate(docs_sections):
-        diff = set(sec) - common
+        diff = set(sec) - common_set
         if diff:
             anomalies.append({
                 "doc_index": i,
