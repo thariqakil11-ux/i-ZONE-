@@ -786,18 +786,30 @@ def search_doc(query: str, document_id: str | None = None, history: str | None =
         results = search(query, top_k=3)
         formatted_excerpts = "\n\n".join(results)
 
-    prompt = f"""
-    Answer the user's query concisely using ONLY the document excerpts below.
-    Strict rules:
-    - Cite only facts, numbers, dates, and terms explicitly present in the excerpts.
-    - If the document does NOT contain sufficient information to answer, reply ONLY with: "Insufficient information in the provided document."
-    - Do NOT guess, fabricate, or map unrelated headings/IDs to the question.
+    top_rerank = evidence_items[0].get("rerank_score", 0.0) if evidence_items else 0.0
+    if top_rerank >= 0.45:
+        prompt = f"""
+        Answer the user's query concisely using ONLY the facts in the document excerpts below.
+        List all relevant items, numbers, dates, and terms directly from the excerpts.
 
-    Query: "{query}"
+        Query: "{query}"
 
-    Document Excerpts:
-    {formatted_excerpts}
-    """
+        Document Excerpts:
+        {formatted_excerpts}
+        """
+    else:
+        prompt = f"""
+        Answer the user's query concisely using ONLY the document excerpts below.
+        Strict rules:
+        - Extract and list the relevant facts, items, numbers, dates, and terms directly from the excerpts.
+        - Only reply "Insufficient information in the provided document." if NONE of the excerpts contain information relevant to the query.
+        - Do NOT guess or fabricate facts not present in the excerpts.
+
+        Query: "{query}"
+
+        Document Excerpts:
+        {formatted_excerpts}
+        """
 
     answer = ask_ollama(prompt).strip()
     lower_ans = answer.lower()

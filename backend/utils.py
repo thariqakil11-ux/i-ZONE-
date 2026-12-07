@@ -649,6 +649,11 @@ def search_document_with_evidence(
         })
 
     reranked.sort(key=lambda x: x["rerank_score"], reverse=True)
+    if reranked and reranked[0]["rerank_score"] >= 0.45:
+        cutoff = max(0.30, reranked[0]["rerank_score"] * 0.55)
+        filtered = [r for r in reranked if r["rerank_score"] >= cutoff]
+        if filtered:
+            return filtered[:top_k]
     return reranked[:top_k]
 
 
