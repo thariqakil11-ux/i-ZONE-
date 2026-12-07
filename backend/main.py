@@ -1,6 +1,7 @@
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import BackgroundTasks, FastAPI, File, Form, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel
 import os
 import shutil
 import time
@@ -8,10 +9,26 @@ import sqlite3
 import json
 import uuid
 from datetime import datetime
+from reports import generate_report_text, build_pdf_report, build_docx_report, build_deadlines_xlsx
+from workflows import run_document_workflow, build_knowledge_graph, WORKFLOW_CONFIGS
+from operations import (
+    init_operations_tables,
+    update_document_metadata,
+    list_collections,
+    create_collection,
+    delete_collection,
+    set_collection_document,
+    search_documents_by_metadata,
+    find_duplicate_documents,
+    multi_document_search,
+    build_consolidated_report,
+)
 from utils import (
-    extract_text, chunk_text, create_index, search, ask_ollama,
+    extract_text, extract_pages, chunk_text, chunk_pages, create_index, search, ask_ollama, ask_ollama_json,
     extract_sections, chunks_store, reset_index, create_batches,
-    get_model, safe_ask, select_chunks, dedupe_chunks, select_high_signal_chunks
+    get_model, safe_ask, select_chunks, dedupe_chunks, select_high_signal_chunks,
+    create_document_index, load_document_index, search_document, search_document_with_evidence, delete_document_files,
+    compare_document_texts
 )
 
 app = FastAPI()
@@ -44,7 +61,7 @@ app.add_middleware(
 
 
 # -------- SQLITE DB --------
-DB_PATH = "analysis_history.db"
+DB_PATH = os.getenv("DB_PATH", "analysis_history.db")
 
 def init_db():
     con = sqlite3.connect(DB_PATH)
@@ -59,6 +76,27 @@ def init_db():
             final_report    TEXT
         )
     """)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS documents (
+            document_id     TEXT PRIMARY KEY,
+            filename        TEXT NOT NULL,
+            created_at      TEXT NOT NULL,
+            total_chunks    INTEGER NOT NULL,
+            total_batches   INTEGER DEFAULT 0,
+            embedding_dim   INTEGER DEFAULT 0,
+            batch_summaries TEXT DEFAULT '[]',
+            final_report    TEXT DEFAULT '',
+            structured_extraction TEXT DEFAULT ''
+        )
+    """)
+    try:
+        con.execute("ALTER TABLE documents ADD COLUMN structured_extraction TEXT DEFAULT ''")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        con.execute("ALTER TABLE documents ADD COLUMN knowledge_graph TEXT DEFAULT ''")
+    except sqlite3.OperationalError:
+        pass
     con.commit()
     con.close()
 
@@ -72,7 +110,30 @@ def save_to_db(filename, total_batches, total_chunks, batch_summaries, final_rep
     con.commit()
     con.close()
 
+def save_document(document_id, filename, total_chunks, total_batches=0, embedding_dim=0, batch_summaries=None, final_report=""):
+    con = sqlite3.connect(DB_PATH)
+    con.execute(
+        """
+        INSERT OR REPLACE INTO documents
+        (document_id, filename, created_at, total_chunks, total_batches, embedding_dim, batch_summaries, final_report)
+        VALUES (?,?,?,?,?,?,?,?)
+        """,
+        (
+            document_id,
+            filename,
+            datetime.now().isoformat(),
+            total_chunks,
+            total_batches,
+            embedding_dim,
+            json.dumps(batch_summaries or []),
+            final_report or "",
+        ),
+    )
+    con.commit()
+    con.close()
+
 init_db()
+init_operations_tables(DB_PATH)
 
 
 def _is_pdf(file: UploadFile) -> bool:
@@ -85,28 +146,440 @@ async def upload_pdf(file: UploadFile = File(...)):
     if not _is_pdf(file):
         return JSONResponse({"error": "Only .pdf files are supported."}, status_code=400)
 
-    file_path = f"temp_{os.path.basename(file.filename or 'upload.pdf')}"
+    filename = os.path.basename(file.filename or "upload.pdf")
+    file_path = f"temp_{filename}"
 
     try:
         with open(file_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
 
-        text = extract_text(file_path)
+        pages = extract_pages(file_path)
+        text = "\n".join(p["text"] for p in pages)
 
-        if len(text.strip()) < 100:
-            return {"error": "Text extraction failed (maybe scanned PDF)"}
+        if len(text.strip()) < 20:
+            return {"error": "Text extraction failed (empty or unreadable PDF)"}
 
-        chunks = chunk_text(text)
-        reset_index()
+        structured_chunks = chunk_pages(pages)
+        plain_chunks = [c["text"] for c in structured_chunks]
+        document_id = f"doc_{uuid.uuid4().hex[:12]}"
         try:
-            create_index(chunks)
+            chunk_count, dim = create_document_index(document_id, structured_chunks)
         except Exception as e:
             return {"error": "Failed to create vector index: " + str(e)}
 
-        return {"message": "Document processed successfully", "chunks": len(chunks)}
+        save_document(
+            document_id=document_id,
+            filename=filename,
+            total_chunks=chunk_count,
+            embedding_dim=dim,
+        )
+
+        # Keep legacy global store updated for backward compatibility
+        reset_index()
+        try:
+            create_index(plain_chunks)
+        except Exception:
+            pass
+
+        return {
+            "document_id": document_id,
+            "filename": filename,
+            "message": "Document processed successfully",
+            "chunks": chunk_count,
+            "embedding_dim": dim,
+        }
     finally:
         if os.path.exists(file_path):
             os.remove(file_path)
+
+
+class MetadataUpdateRequest(BaseModel):
+    tags: list[str] | None = None
+    category: str | None = None
+    author: str | None = None
+    workspace: str | None = None
+    notes: str | None = None
+
+
+class MultiSearchRequest(BaseModel):
+    document_ids: list[str]
+    query: str
+    top_k: int = 6
+    history: list[str] | None = None
+
+
+class ConsolidatedReportRequest(BaseModel):
+    document_ids: list[str]
+    report_type: str = "executive"
+    export_format: str = "json"
+
+
+class CollectionCreateRequest(BaseModel):
+    name: str
+    description: str = ""
+    workspace: str = "Default"
+
+
+class CollectionDocRequest(BaseModel):
+    document_id: str
+
+
+# -------- DOCUMENT REGISTRY (LIST / METADATA / DEDUPE / MULTI-DOC / COLLECTIONS) --------
+@app.get("/documents")
+def list_documents():
+    con = sqlite3.connect(DB_PATH)
+    rows = con.execute(
+        "SELECT document_id, filename, created_at, total_chunks, total_batches, embedding_dim, final_report, metadata_json FROM documents ORDER BY created_at DESC"
+    ).fetchall()
+    links = con.execute("SELECT document_id, collection_id FROM collection_documents").fetchall()
+    con.close()
+    doc_cols: dict[str, list[str]] = {}
+    for did, cid in links:
+        doc_cols.setdefault(did, []).append(cid)
+    docs_out = []
+    for r in rows:
+        try:
+            meta = json.loads(r[7] or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except Exception:
+            meta = {}
+        docs_out.append({
+            "document_id": r[0],
+            "filename": r[1],
+            "created_at": r[2],
+            "total_chunks": r[3],
+            "total_batches": r[4],
+            "embedding_dim": r[5],
+            "has_report": bool(r[6]),
+            "metadata": {
+                "tags": meta.get("tags") or [],
+                "category": meta.get("category") or "",
+                "author": meta.get("author") or "",
+                "workspace": meta.get("workspace") or "Default",
+                "notes": meta.get("notes") or "",
+            },
+            "collection_ids": doc_cols.get(r[0], []),
+        })
+    return {"documents": docs_out}
+
+
+@app.get("/documents/search-metadata")
+def search_metadata_endpoint(
+    q: str = "",
+    tag: str = "",
+    category: str = "",
+    workspace: str = "",
+    collection_id: str = "",
+):
+    results = search_documents_by_metadata(
+        DB_PATH, q=q, tag=tag, category=category, workspace=workspace, collection_id=collection_id
+    )
+    return {"documents": results, "count": len(results)}
+
+
+@app.get("/documents/duplicates")
+def detect_duplicates_endpoint(threshold: float = 0.75):
+    bounded = max(0.3, min(1.0, float(threshold)))
+    return find_duplicate_documents(DB_PATH, threshold=bounded)
+
+
+@app.post("/documents/multi-search")
+def multi_search_endpoint(req: MultiSearchRequest):
+    if not req.document_ids or not req.query.strip():
+        return JSONResponse({"error": "Select at least one document and enter a query."}, status_code=400)
+    return multi_document_search(
+        DB_PATH,
+        document_ids=req.document_ids,
+        query=req.query.strip(),
+        top_k=max(2, min(12, req.top_k)),
+        previous_queries=req.history,
+    )
+
+
+@app.post("/documents/consolidated-report")
+def consolidated_report_endpoint(req: ConsolidatedReportRequest):
+    if not req.document_ids:
+        return JSONResponse({"error": "Select at least one document."}, status_code=400)
+    fmt = req.export_format.lower().strip()
+    rtype = req.report_type.lower().strip()
+    try:
+        bundle = build_consolidated_report(req.document_ids, rtype, _ensure_structured)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=404)
+
+    title_name = f"Consolidated ({len(bundle['filenames'])} docs)"
+    if fmt == "pdf":
+        data = build_pdf_report(rtype, title_name, bundle["report_text"])
+        return Response(
+            content=data,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="izone-consolidated-{rtype}.pdf"'},
+        )
+    if fmt == "docx":
+        data = build_docx_report(rtype, title_name, bundle["report_text"], bundle["consolidated_structured"])
+        return Response(
+            content=data,
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            headers={"Content-Disposition": f'attachment; filename="izone-consolidated-{rtype}.docx"'},
+        )
+    if fmt == "xlsx":
+        data = build_deadlines_xlsx(title_name, bundle["consolidated_structured"])
+        return Response(
+            content=data,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": 'attachment; filename="izone-consolidated-findings.xlsx"'},
+        )
+    if fmt == "md":
+        md = f"# Consolidated {rtype.title()} Report\n\nSources: {', '.join(bundle['filenames'])}\n\n{bundle['report_text']}\n"
+        return Response(
+            content=md.encode("utf-8"),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="izone-consolidated-{rtype}.md"'},
+        )
+    return bundle
+
+
+@app.patch("/documents/{document_id}/metadata")
+def patch_document_metadata(document_id: str, req: MetadataUpdateRequest):
+    meta = update_document_metadata(
+        DB_PATH,
+        document_id,
+        tags=req.tags,
+        category=req.category,
+        author=req.author,
+        workspace=req.workspace,
+        notes=req.notes,
+    )
+    if meta is None:
+        return JSONResponse({"error": "Document not found."}, status_code=404)
+    return {"document_id": document_id, "metadata": meta}
+
+
+@app.get("/collections")
+def get_collections_endpoint():
+    return {"collections": list_collections(DB_PATH)}
+
+
+@app.post("/collections")
+def create_collection_endpoint(req: CollectionCreateRequest):
+    if not req.name.strip():
+        return JSONResponse({"error": "Collection name is required."}, status_code=400)
+    return create_collection(DB_PATH, req.name, req.description, req.workspace)
+
+
+@app.delete("/collections/{collection_id}")
+def delete_collection_endpoint(collection_id: str):
+    if not delete_collection(DB_PATH, collection_id):
+        return JSONResponse({"error": "Collection not found."}, status_code=404)
+    return {"message": "Collection deleted", "collection_id": collection_id}
+
+
+@app.post("/collections/{collection_id}/documents")
+def add_collection_doc_endpoint(collection_id: str, req: CollectionDocRequest):
+    if not set_collection_document(DB_PATH, collection_id, req.document_id, attach=True):
+        return JSONResponse({"error": "Collection or document not found."}, status_code=404)
+    return {"collection_id": collection_id, "document_id": req.document_id, "attached": True}
+
+
+@app.delete("/collections/{collection_id}/documents/{document_id}")
+def remove_collection_doc_endpoint(collection_id: str, document_id: str):
+    if not set_collection_document(DB_PATH, collection_id, document_id, attach=False):
+        return JSONResponse({"error": "Collection or document not found."}, status_code=404)
+    return {"collection_id": collection_id, "document_id": document_id, "attached": False}
+
+
+@app.get("/documents/{document_id}")
+def get_document_detail(document_id: str):
+    con = sqlite3.connect(DB_PATH)
+    row = con.execute(
+        "SELECT document_id, filename, created_at, total_chunks, total_batches, embedding_dim, batch_summaries, final_report FROM documents WHERE document_id=?",
+        (document_id,),
+    ).fetchone()
+    con.close()
+    if not row:
+        return JSONResponse({"error": "Document not found."}, status_code=404)
+
+    _, doc_chunks = load_document_index(document_id)
+    return {
+        "document_id": row[0],
+        "filename": row[1],
+        "created_at": row[2],
+        "total_chunks": row[3],
+        "total_batches": row[4],
+        "embedding_dim": row[5],
+        "batch_summaries": json.loads(row[6] or "[]"),
+        "final_report": row[7] or "",
+        "chunks": doc_chunks or [],
+    }
+
+
+@app.delete("/documents/{document_id}")
+def delete_document(document_id: str):
+    con = sqlite3.connect(DB_PATH)
+    cur = con.execute("DELETE FROM documents WHERE document_id=?", (document_id,))
+    con.commit()
+    con.close()
+    delete_document_files(document_id)
+    if cur.rowcount == 0:
+        return JSONResponse({"error": "Document not found."}, status_code=404)
+    return {"message": "Document deleted", "document_id": document_id}
+
+
+# -------- AUTOMATED DELIVERABLES (PDF / DOCX / XLSX / JSON) --------
+def _ensure_structured(document_id: str) -> tuple[str, str, dict, list[dict]]:
+    con = sqlite3.connect(DB_PATH)
+    row = con.execute(
+        "SELECT filename, final_report, structured_extraction FROM documents WHERE document_id=?",
+        (document_id,),
+    ).fetchone()
+    con.close()
+    if not row:
+        return "", "", {}, []
+
+    filename, final_report, raw_struct = row[0], row[1] or "", row[2] or ""
+    _, doc_chunks = load_document_index(document_id)
+    doc_chunks = doc_chunks or []
+
+    structured = {}
+    if raw_struct:
+        try:
+            structured = _normalize_extraction(json.loads(raw_struct))
+        except Exception:
+            structured = {}
+
+    if not structured:
+        res = extract_info(document_id=document_id)
+        if isinstance(res, dict) and "structured" in res:
+            structured = res["structured"]
+
+    return filename, final_report, structured, doc_chunks
+
+
+@app.get("/documents/{document_id}/report")
+def export_document_report(
+    document_id: str,
+    report_type: str = "executive",
+    format: str = "pdf",
+):
+    filename, final_report, structured, doc_chunks = _ensure_structured(document_id)
+    if not filename:
+        return JSONResponse({"error": "Document not found."}, status_code=404)
+
+    base = os.path.splitext(filename)[0]
+    rtype = report_type.lower()
+    fmt = format.lower()
+
+    body_text = generate_report_text(rtype, filename, doc_chunks, final_report, structured)
+
+    if fmt == "json":
+        payload = json.dumps(
+            {
+                "document_id": document_id,
+                "filename": filename,
+                "report_type": rtype,
+                "report_text": body_text,
+                "structured": structured,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ).encode("utf-8")
+        return Response(
+            content=payload,
+            media_type="application/json",
+            headers={"Content-Disposition": f'attachment; filename="{base}-{rtype}.json"'},
+        )
+
+    if fmt == "docx":
+        docx_bytes = build_docx_report(rtype, filename, body_text, structured)
+        return Response(
+            content=docx_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            headers={"Content-Disposition": f'attachment; filename="{base}-{rtype}.docx"'},
+        )
+
+    pdf_bytes = build_pdf_report(rtype, filename, body_text)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{base}-{rtype}.pdf"'},
+    )
+
+
+@app.get("/documents/{document_id}/deadlines.xlsx")
+def export_deadlines_excel(document_id: str):
+    filename, _, structured, _ = _ensure_structured(document_id)
+    if not filename:
+        return JSONResponse({"error": "Document not found."}, status_code=404)
+
+    base = os.path.splitext(filename)[0]
+    xlsx_bytes = build_deadlines_xlsx(filename, structured)
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{base}-deadlines.xlsx"'},
+    )
+
+
+# -------- DOCUMENT INTELLIGENCE WORKFLOWS & KNOWLEDGE GRAPH --------
+@app.get("/workflows")
+def list_workflows():
+    return {
+        "workflows": [
+            {"id": wid, "title": cfg["title"], "keys": list(cfg["keys"])}
+            for wid, cfg in WORKFLOW_CONFIGS.items()
+        ]
+    }
+
+
+@app.post("/documents/{document_id}/workflow")
+def execute_workflow(document_id: str, workflow_id: str):
+    filename = _get_document_filename(document_id)
+    if filename == "Uploaded Document":
+        con = sqlite3.connect(DB_PATH)
+        row = con.execute("SELECT filename FROM documents WHERE document_id=?", (document_id,)).fetchone()
+        con.close()
+        if not row:
+            return JSONResponse({"error": "Document not found."}, status_code=404)
+        filename = row[0]
+
+    res = run_document_workflow(document_id, filename, workflow_id)
+    if "error" in res:
+        return JSONResponse(res, status_code=400 if "Unknown" in res["error"] else 404)
+    return res
+
+
+@app.get("/documents/{document_id}/knowledge-graph")
+def get_knowledge_graph(document_id: str, refresh: bool = False):
+    con = sqlite3.connect(DB_PATH)
+    row = con.execute(
+        "SELECT filename, knowledge_graph FROM documents WHERE document_id=?",
+        (document_id,),
+    ).fetchone()
+    con.close()
+    if not row:
+        return JSONResponse({"error": "Document not found."}, status_code=404)
+
+    filename, cached_kg = row[0], row[1]
+    if cached_kg and not refresh:
+        try:
+            parsed = json.loads(cached_kg)
+            if isinstance(parsed, dict) and parsed.get("nodes"):
+                return parsed
+        except Exception:
+            pass
+
+    _, _, structured, _ = _ensure_structured(document_id)
+    kg = build_knowledge_graph(document_id, filename, structured)
+
+    con = sqlite3.connect(DB_PATH)
+    con.execute(
+        "UPDATE documents SET knowledge_graph=? WHERE document_id=?",
+        (json.dumps(kg), document_id),
+    )
+    con.commit()
+    con.close()
+    return kg
 
 
 # -------- INDEX RESET --------
@@ -118,14 +591,18 @@ def reset_index_endpoint():
 
 # -------- SUMMARIZE --------
 @app.get("/summarize")
-def summarize():
-    # broad coverage
-    initial_chunks = chunks_store[:6]
+def summarize(document_id: str | None = None):
+    if document_id:
+        _, doc_chunks = load_document_index(document_id)
+        if not doc_chunks:
+            return JSONResponse({"error": "Document index not found."}, status_code=404)
+        initial_chunks = [c["text"] for c in doc_chunks[:6]]
+        relevant_chunks = search_document(document_id, "important points decisions risks summary", top_k=3)
+    else:
+        initial_chunks = chunks_store[:6]
+        relevant_chunks = search("important points decisions risks summary", top_k=3)
 
-    # important parts
-    relevant_chunks = search("important points decisions risks summary", top_k=3)
-
-    all_chunks = initial_chunks + relevant_chunks
+    all_chunks = dedupe_chunks(initial_chunks + relevant_chunks)
 
     prompt = f"""
     Summarize this document clearly in bullet points:
@@ -134,55 +611,236 @@ def summarize():
     """
 
     result = ask_ollama(prompt)
-    return {"summary": result}
+    return {"document_id": document_id, "summary": result}
 
 
-# -------- EXTRACT IMPORTANT INFO --------
+EXTRACTION_KEYS = (
+    "entities",
+    "dates",
+    "obligations",
+    "risks",
+    "decisions",
+    "action_items",
+    "financials",
+)
+
+
+def _coerce_item(key: str, item) -> dict:
+    if isinstance(item, dict):
+        return item
+    text = str(item).strip()
+    if key == "entities":
+        return {"name": text, "type": "Entity"}
+    if key == "dates":
+        return {"date": text, "label": "Date"}
+    if key == "obligations":
+        return {"party": "", "requirement": text}
+    if key == "risks":
+        return {"severity": "Medium", "risk": text, "impact": ""}
+    if key == "decisions":
+        return {"decision": text, "status": "Noted"}
+    if key == "action_items":
+        return {"task": text, "owner": "", "due_date": ""}
+    return {"item": text, "amount": text, "type": "Financial"}
+
+
+def _normalize_extraction(raw: dict) -> dict:
+    out = {}
+    for key in EXTRACTION_KEYS:
+        val = raw.get(key)
+        if isinstance(val, list):
+            out[key] = [_coerce_item(key, x) for x in val if x]
+        elif isinstance(val, dict):
+            if key == "financials":
+                out[key] = [{"item": k, "amount": str(v), "type": "Financial"} for k, v in val.items() if v]
+            else:
+                out[key] = [val]
+        elif isinstance(val, str) and val.strip():
+            out[key] = [_coerce_item(key, val)]
+        else:
+            out[key] = []
+    return out
+
+
+# -------- EXTRACT IMPORTANT INFO (STRUCTURED JSON) --------
 @app.get("/extract")
-def extract_info():
-    relevant_chunks = search("dates deadlines risks decisions key info", top_k=4)
+def extract_info(document_id: str | None = None, refresh: bool = False):
+    source_name = "Current Session Document"
 
+    if document_id:
+        con = sqlite3.connect(DB_PATH)
+        row = con.execute(
+            "SELECT filename, structured_extraction FROM documents WHERE document_id=?",
+            (document_id,),
+        ).fetchone()
+        con.close()
+        if not row:
+            return JSONResponse({"error": "Document not found."}, status_code=404)
+        source_name = row[0]
+        if row[1] and not refresh:
+            try:
+                cached = json.loads(row[1])
+                if isinstance(cached, dict):
+                    return {
+                        "document_id": document_id,
+                        "filename": source_name,
+                        "cached": True,
+                        "structured": _normalize_extraction(cached),
+                    }
+            except Exception:
+                pass
+
+        _, doc_chunks = load_document_index(document_id)
+        if not doc_chunks:
+            return JSONResponse({"error": "Document index not found."}, status_code=404)
+
+        lead_items = [
+            {"page": c.get("page", 1), "chunk_index": c.get("chunk_index", 1), "text": c.get("text", "")}
+            for c in doc_chunks[:2]
+        ]
+        sem_items = search_document_with_evidence(
+            document_id,
+            "entities dates deadlines obligations requirements risks decisions tasks owners budget payments penalties",
+            top_k=3,
+        )
+        seen_idx = set()
+        merged = []
+        for item in lead_items + sem_items:
+            ci = item["chunk_index"]
+            if ci not in seen_idx:
+                seen_idx.add(ci)
+                merged.append(f"[Page {item['page']} · Chunk {ci}]\n{item['text']}")
+        excerpts = "\n\n".join(merged[:2])
+    else:
+        relevant_chunks = search("dates deadlines risks decisions key info payments", top_k=4)
+        excerpts = "\n\n".join(relevant_chunks)
+
+    excerpts = excerpts[:2400]
     prompt = f"""
-    Extract the following:
+Extract structured JSON from the text below with these exact 7 keys:
+entities (people, companies, locations, organizations),
+dates (dates, deadlines, effective dates),
+obligations (requirements and responsibilities),
+risks (potential risks and warnings),
+decisions (decisions and approvals),
+action_items (tasks, owners, due dates),
+financials (amounts, payments, budgets, penalties).
+Only include facts explicitly in the text. Use [] if none.
 
-    - Important Dates
-    - Deadlines
-    - Key Decisions
-    - Risks
+Text:
+{excerpts}
+"""
+    raw_json = ask_ollama_json(prompt, num_predict=550)
+    structured = _normalize_extraction(raw_json)
 
-    Return in clean bullet format.
+    if document_id:
+        con = sqlite3.connect(DB_PATH)
+        con.execute(
+            "UPDATE documents SET structured_extraction=? WHERE document_id=?",
+            (json.dumps(structured), document_id),
+        )
+        con.commit()
+        con.close()
 
-    Content:
-    {relevant_chunks}
-    """
+    return {
+        "document_id": document_id,
+        "filename": source_name,
+        "cached": False,
+        "structured": structured,
+    }
 
-    result = ask_ollama(prompt)
-    return {"data": result}
+
+def _get_document_filename(document_id: str) -> str:
+    con = sqlite3.connect(DB_PATH)
+    row = con.execute("SELECT filename FROM documents WHERE document_id=?", (document_id,)).fetchone()
+    con.close()
+    return row[0] if row else "Uploaded Document"
 
 
 # -------- SEARCH DOCUMENT --------
 @app.get("/search")
-def search_doc(query: str):
-    results = search(query, top_k=3)
+def search_doc(query: str, document_id: str | None = None, history: str | None = None):
+    source_name = "Current Session Document"
+    evidence_items = []
+    prev_queries = []
+    if history:
+        try:
+            parsed_hist = json.loads(history)
+            if isinstance(parsed_hist, list):
+                prev_queries = [str(x) for x in parsed_hist if x]
+        except Exception:
+            prev_queries = [h.strip() for h in history.split("|") if h.strip()]
+
+    if document_id:
+        evidence_items = search_document_with_evidence(
+            document_id, query, top_k=4, previous_queries=prev_queries
+        )
+        if not evidence_items:
+            return JSONResponse({"error": "Document index not found."}, status_code=404)
+        source_name = _get_document_filename(document_id)
+        formatted_excerpts = "\n\n".join(
+            f"[Page {item['page']} · Chunk {item['chunk_index']} · Section: {item.get('section', 'General')}]\n{item['text']}"
+            for item in evidence_items
+        )
+    else:
+        results = search(query, top_k=3)
+        formatted_excerpts = "\n\n".join(results)
 
     prompt = f"""
-    Answer the user's query using ONLY the document excerpts below.
+    Answer the user's query concisely using ONLY the document excerpts below.
     Strict rules:
     - Cite only facts, numbers, dates, and terms explicitly present in the excerpts.
-    - If the requested information is NOT present in the excerpts, reply clearly: "Not found in the provided document."
+    - If the document does NOT contain sufficient information to answer, reply ONLY with: "Insufficient information in the provided document."
     - Do NOT guess, fabricate, or map unrelated headings/IDs to the question.
 
     Query: "{query}"
 
     Document Excerpts:
-    {results}
+    {formatted_excerpts}
     """
 
-    answer = ask_ollama(prompt)
+    answer = ask_ollama(prompt).strip()
+    lower_ans = answer.lower()
+    top_score = max(
+        (evidence_items[0].get("rerank_score", 0.0), evidence_items[0].get("score", 0.0))
+    ) if evidence_items else 0.0
+    insufficient = (
+        "insufficient information" in lower_ans
+        or "not found in the provided document" in lower_ans
+        or (bool(evidence_items) and evidence_items[0].get("score", 0.0) < 0.25 and evidence_items[0].get("rerank_score", 0.0) < 0.30)
+    )
+
+    if insufficient and "insufficient information" not in lower_ans and "not found in the provided document" not in lower_ans:
+        answer = "Insufficient information in the provided document to answer this question reliably."
+
+    top_strength = "Insufficient evidence" if insufficient else (evidence_items[0]["strength"] if evidence_items else "Moderate evidence")
+    formatted_evidence = (
+        []
+        if insufficient
+        else [
+            {
+                "source": source_name,
+                "page": item["page"],
+                "chunk_index": item["chunk_index"],
+                "section": item.get("section", "General"),
+                "has_table": bool(item.get("has_table", False)),
+                "snippet": item["text"][:320].strip() + ("..." if len(item["text"]) > 320 else ""),
+                "strength": item["strength"],
+                "score": item.get("rerank_score", item["score"]),
+            }
+            for item in evidence_items
+        ]
+    )
 
     return {
+        "document_id": document_id,
+        "filename": source_name,
         "query": query,
-        "results": answer
+        "results": answer,
+        "confidence": top_strength,
+        "insufficient_evidence": insufficient,
+        "expanded_terms": evidence_items[0].get("expanded_terms", []) if evidence_items else [],
+        "evidence": formatted_evidence,
     }
 
 
@@ -195,6 +853,12 @@ def batch_status():
         "total": len(batch_data["batches"]),
         "completed": len(batch_data["results"])
     }
+
+
+@app.get("/health")
+def health_check():
+    """Standard load-balancer / container healthcheck endpoint."""
+    return {"status": "ok"}
 
 
 @app.get("/status")
@@ -469,12 +1133,20 @@ Content:
     return safe_ask(final_prompt, "final")
 
 
-def _run_batch_job(job_id: str, filename: str, all_chunks: list[str], mode: str):
+def _run_batch_job(job_id: str, document_id: str, filename: str, structured_chunks: list[dict], mode: str):
     global processing_status, logs, batch_data
     job = jobs[job_id]
     pipeline_start = time.time()
+    all_chunks = [c["text"] for c in structured_chunks]
 
     try:
+        # Persist dedicated FAISS index with page numbers for this document_id
+        embedding_dim = 0
+        try:
+            _, embedding_dim = create_document_index(document_id, structured_chunks)
+        except Exception:
+            pass
+
         selected_chunks = all_chunks
         if mode == "fast" and len(all_chunks) > 10:
             job["step"] = "Indexing"
@@ -596,8 +1268,18 @@ Content:
             batch_summaries=[r["analysis"] for r in batch_results],
             final_report=validated,
         )
+        save_document(
+            document_id=document_id,
+            filename=filename,
+            total_chunks=len(all_chunks),
+            total_batches=len(batches),
+            embedding_dim=embedding_dim,
+            batch_summaries=[r["analysis"] for r in batch_results],
+            final_report=validated,
+        )
 
         job["result"] = {
+            "document_id": document_id,
             "filename": filename,
             "mode": mode,
             "total_chunks": len(all_chunks),
@@ -636,21 +1318,30 @@ def batch_summarize(
     try:
         with open(file_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
-        text = extract_text(file_path)
+        pages = extract_pages(file_path)
+        text = "\n".join(p["text"] for p in pages)
     finally:
         if os.path.exists(file_path):
             os.remove(file_path)
 
-    if len(text.strip()) < 100:
-        return {"error": "Text extraction failed (scanned/image PDF?)"}
+    if len(text.strip()) < 20:
+        return {"error": "Text extraction failed (empty or unreadable PDF)"}
 
-    chunks = chunk_text(text)
+    chunks = chunk_pages(pages)
     estimated_chunks = min(len(chunks), 24) if (normalized_mode == "fast" and len(chunks) > 10) else len(chunks)
     estimated_batches = max(1, (estimated_chunks + 2) // 3)
 
+    document_id = f"doc_{uuid.uuid4().hex[:12]}"
     job_id = uuid.uuid4().hex[:12]
+    # Keep job registry bounded in long-running deployments
+    if len(jobs) >= 50:
+        oldest_done = [jid for jid, j in jobs.items() if j.get("status") != "processing"]
+        for jid in oldest_done[: max(1, len(jobs) - 49)]:
+            jobs.pop(jid, None)
+
     jobs[job_id] = {
         "job_id": job_id,
+        "document_id": document_id,
         "filename": file.filename or "document.pdf",
         "mode": normalized_mode,
         "status": "processing",
@@ -666,11 +1357,12 @@ def batch_summarize(
         "cancelled": False,
     }
 
-    background_tasks.add_task(_run_batch_job, job_id, file.filename or "document.pdf", chunks, normalized_mode)
+    background_tasks.add_task(_run_batch_job, job_id, document_id, file.filename or "document.pdf", chunks, normalized_mode)
 
     return JSONResponse(
         {
             "job_id": job_id,
+            "document_id": document_id,
             "filename": file.filename or "document.pdf",
             "mode": normalized_mode,
             "status": "processing",
@@ -869,14 +1561,17 @@ Content:
 
 # -------- COMPARE --------
 @app.post("/compare")
-async def compare_docs(files: list[UploadFile]):
+async def compare_docs(files: list[UploadFile], template: str = Form("none")):
     docs_sections = []
+    docs_texts = []
+    docs_names = []
 
     for file in files:
         if not _is_pdf(file):
             return JSONResponse({"error": f"Only .pdf files are supported ({file.filename})."}, status_code=400)
 
-        file_path = f"temp_{os.path.basename(file.filename or 'compare.pdf')}"
+        name = os.path.basename(file.filename or "compare.pdf")
+        file_path = f"temp_{name}"
         try:
             with open(file_path, "wb") as buffer:
                 shutil.copyfileobj(file.file, buffer)
@@ -884,6 +1579,8 @@ async def compare_docs(files: list[UploadFile]):
             text = extract_text(file_path)
             sections = extract_sections(text)
             docs_sections.append(sections)
+            docs_texts.append(text)
+            docs_names.append(name)
         finally:
             if os.path.exists(file_path):
                 os.remove(file_path)
@@ -891,7 +1588,6 @@ async def compare_docs(files: list[UploadFile]):
     if not docs_sections:
         return {"common_sections": [], "anomalies": []}
 
-    # Find common sections (less strict: present in at least N-1 docs)
     from collections import Counter
 
     all_sections = [sec for doc in docs_sections for sec in doc]
@@ -899,7 +1595,6 @@ async def compare_docs(files: list[UploadFile]):
     min_count = len(docs_sections) if len(docs_sections) <= 2 else len(docs_sections) - 1
     common = [sec for sec, count in counts.items() if count >= min_count]
 
-    # Find anomalies
     common_set = set(common)
     anomalies = []
     for i, sec in enumerate(docs_sections):
@@ -910,7 +1605,79 @@ async def compare_docs(files: list[UploadFile]):
                 "unique_sections": list(diff)
             })
 
+    diff_data = {
+        "added_clauses": [],
+        "removed_clauses": [],
+        "modified_clauses": [],
+        "paraphrased_equivalents": [],
+        "missing_template_clauses": [],
+        "metric_changes": {"dates": {"removed": [], "added": []}, "amounts": {"removed": [], "added": []}, "obligations": {"removed": [], "added": []}},
+    }
+    contradictions = []
+    comparison_summary = "Documents are semantically equivalent."
+
+    if len(docs_texts) >= 2:
+        diff_data = compare_document_texts(docs_texts[0], docs_texts[1], template_id=template)
+        has_changes = bool(
+            diff_data["added_clauses"]
+            or diff_data["removed_clauses"]
+            or diff_data["modified_clauses"]
+        )
+        if has_changes:
+            diff_brief = {
+                "modified": [
+                    {"index": idx, "before": m["before"], "after": m["after"]}
+                    for idx, m in enumerate(diff_data["modified_clauses"][:6])
+                ],
+                "added": diff_data["added_clauses"][:5],
+                "removed": diff_data["removed_clauses"][:5],
+                "dates": diff_data["metric_changes"]["dates"],
+                "amounts": diff_data["metric_changes"]["amounts"],
+            }
+            cmp_prompt = f"""
+Compare Document A ({docs_names[0]}) and Document B ({docs_names[1]}) using the changes below.
+Return ONLY valid JSON with:
+- "contradictions": [{{"topic": "...", "doc_a": "...", "doc_b": "...", "severity": "High|Medium|Low"}}]
+- "impact_analysis": [{{"index": 0, "meaning_change": "Legal|Operational|Financial|Wording", "impact": "1-sentence impact"}}]
+- "comparison_summary": concise 2-3 sentence executive summary of legal/operational meaning changes.
+
+Changes:
+{json.dumps(diff_brief, ensure_ascii=False)[:2200]}
+"""
+            llm_cmp = ask_ollama_json(cmp_prompt, num_predict=520)
+            raw_c = llm_cmp.get("contradictions")
+            if isinstance(raw_c, list):
+                contradictions = [c for c in raw_c if isinstance(c, dict)]
+
+            impacts = llm_cmp.get("impact_analysis")
+            if isinstance(impacts, list):
+                for imp in impacts:
+                    if isinstance(imp, dict) and isinstance(imp.get("index"), int):
+                        i_mod = imp["index"]
+                        if 0 <= i_mod < len(diff_data["modified_clauses"]):
+                            diff_data["modified_clauses"][i_mod]["meaning_change"] = str(imp.get("meaning_change") or "Operational")
+                            diff_data["modified_clauses"][i_mod]["impact"] = str(imp.get("impact") or "")
+
+            if isinstance(llm_cmp.get("comparison_summary"), str) and llm_cmp["comparison_summary"].strip():
+                comparison_summary = llm_cmp["comparison_summary"].strip()
+            else:
+                comparison_summary = (
+                    f"Detected {len(diff_data['modified_clauses'])} modified, "
+                    f"{len(diff_data['added_clauses'])} added, and "
+                    f"{len(diff_data['removed_clauses'])} removed clauses between {docs_names[0]} and {docs_names[1]}."
+                )
+
     return {
+        "doc_a": docs_names[0] if len(docs_names) > 0 else "",
+        "doc_b": docs_names[1] if len(docs_names) > 1 else "",
         "common_sections": list(common),
-        "anomalies": anomalies
+        "anomalies": anomalies,
+        "added_clauses": diff_data["added_clauses"],
+        "removed_clauses": diff_data["removed_clauses"],
+        "modified_clauses": diff_data["modified_clauses"],
+        "paraphrased_equivalents": diff_data["paraphrased_equivalents"],
+        "missing_template_clauses": diff_data["missing_template_clauses"],
+        "metric_changes": diff_data["metric_changes"],
+        "contradictions": contradictions,
+        "comparison_summary": comparison_summary,
     }

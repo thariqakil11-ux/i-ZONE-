@@ -1,0 +1,53 @@
+{
+  "top_k": 4,
+  "retrieval_recall_at_k": 1.0,
+  "precision_at_k": 0.312,
+  "citation_accuracy": 1.0,
+  "answer_correctness": 1.0,
+  "hallucination_rate": 0.0,
+  "extraction_accuracy": 0.625,
+  "details": [
+    {
+      "id": "q1",
+      "latency_s": 16.54,
+      "recall": 1.0,
+      "precision": 0.25,
+      "citation_ok": true,
+      "answer_ok": true
+    },
+    {
+      "id": "q2",
+      "latency_s": 15.19,
+      "recall": 1.0,
+      "precision": 0.25,
+      "citation_ok": true,
+      "answer_ok": true
+    },
+    {
+      "id": "q3",
+      "latency_s": 15.66,
+      "recall": 1.0,
+      "precision": 0.5,
+      "citation_ok": true,
+      "answer_ok": true
+    },
+    {
+      "id": "q4",
+      "latency_s": 15.02,
+      "recall": 1.0,
+      "precision": 0.25,
+      "citation_ok": true,
+      "answer_ok": true
+    },
+    {
+      "id": "q5_unanswerable",
+      "latency_s": 13.81,
+      "refused_cleanly": true
+    },
+    {
+      "id": "q6_unanswerable",
+      "latency_s": 12.91,
+      "refused_cleanly": true
+    }
+  ]
+}
