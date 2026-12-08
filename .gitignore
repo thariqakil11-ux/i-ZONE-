@@ -61,11 +61,13 @@ lerna-debug.log*
 # TypeScript cache
 *.tsbuildinfo
 
-# ─── Database & Temporary Files ──────────────────────────────────────────────
+# ─── Database, Vector Indexes & Temporary Files ──────────────────────────────
 *.db
 *.sqlite
 *.sqlite3
 analysis_history.db
+*.faiss
+backend/data/
 
 # Temp uploaded files in backend
 backend/temp_*

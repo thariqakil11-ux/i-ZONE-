@@ -154,6 +154,55 @@ def create_collection(db_path: str, name: str, description: str = "", workspace:
     }
 
 
+def get_collection(db_path: str, collection_id: str) -> dict | None:
+    con = sqlite3.connect(db_path)
+    row = con.execute(
+        "SELECT collection_id, name, description, workspace, created_at FROM collections WHERE collection_id=?",
+        (collection_id,),
+    ).fetchone()
+    if not row:
+        con.close()
+        return None
+    links = con.execute(
+        "SELECT document_id FROM collection_documents WHERE collection_id=?",
+        (collection_id,),
+    ).fetchall()
+    con.close()
+    doc_ids = [r[0] for r in links]
+    return {
+        "collection_id": row[0],
+        "name": row[1],
+        "description": row[2] or "",
+        "workspace": row[3] or "Default",
+        "created_at": row[4],
+        "document_ids": doc_ids,
+        "document_count": len(doc_ids),
+    }
+
+
+def update_collection(
+    db_path: str,
+    collection_id: str,
+    name: str | None = None,
+    description: str | None = None,
+    workspace: str | None = None,
+) -> dict | None:
+    existing = get_collection(db_path, collection_id)
+    if not existing:
+        return None
+    new_name = name.strip() if (name is not None and name.strip()) else existing["name"]
+    new_desc = description.strip() if description is not None else existing["description"]
+    new_ws = (workspace.strip() or "Default") if workspace is not None else existing["workspace"]
+    con = sqlite3.connect(db_path)
+    con.execute(
+        "UPDATE collections SET name=?, description=?, workspace=? WHERE collection_id=?",
+        (new_name, new_desc, new_ws, collection_id),
+    )
+    con.commit()
+    con.close()
+    return {**existing, "name": new_name, "description": new_desc, "workspace": new_ws}
+
+
 def delete_collection(db_path: str, collection_id: str) -> bool:
     con = sqlite3.connect(db_path)
     con.execute("DELETE FROM collection_documents WHERE collection_id=?", (collection_id,))

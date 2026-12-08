@@ -1,6 +1,6 @@
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import BackgroundTasks, FastAPI, File, Form, UploadFile
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 import os
 import shutil
@@ -9,7 +9,34 @@ import sqlite3
 import json
 import uuid
 from datetime import datetime
+from chat_service import (
+    answer_conversation_turn,
+    regenerate_last_turn,
+    stream_conversation_turn,
+)
+from config import config
+from conversation_service import (
+    create_conversation,
+    delete_conversation,
+    get_conversation,
+    list_conversations,
+    list_messages,
+    update_conversation,
+)
+from db import init_database
+from ingestion import (
+    create_pending_document,
+    delete_document_complete,
+    get_document_status,
+    get_supported_extensions,
+    ingestion_worker,
+    run_ingestion_sync,
+    schedule_reprocess,
+    validate_upload_bytes,
+)
 from reports import generate_report_text, build_pdf_report, build_docx_report, build_deadlines_xlsx
+from retrieval_engine import RetrievalConfig, retrieval_engine
+from system_monitor import free_system_memory, get_system_metrics, warmup_ollama_model
 from workflows import run_document_workflow, build_knowledge_graph, WORKFLOW_CONFIGS
 from operations import (
     init_operations_tables,
@@ -17,6 +44,8 @@ from operations import (
     list_collections,
     create_collection,
     delete_collection,
+    get_collection,
+    update_collection,
     set_collection_document,
     search_documents_by_metadata,
     find_duplicate_documents,
@@ -61,44 +90,10 @@ app.add_middleware(
 
 
 # -------- SQLITE DB --------
-DB_PATH = os.getenv("DB_PATH", "analysis_history.db")
+DB_PATH = os.getenv("DB_PATH", config.db_path)
 
 def init_db():
-    con = sqlite3.connect(DB_PATH)
-    con.execute("""
-        CREATE TABLE IF NOT EXISTS history (
-            id        INTEGER PRIMARY KEY AUTOINCREMENT,
-            filename  TEXT,
-            timestamp TEXT,
-            total_batches INTEGER,
-            total_chunks  INTEGER,
-            batch_summaries TEXT,
-            final_report    TEXT
-        )
-    """)
-    con.execute("""
-        CREATE TABLE IF NOT EXISTS documents (
-            document_id     TEXT PRIMARY KEY,
-            filename        TEXT NOT NULL,
-            created_at      TEXT NOT NULL,
-            total_chunks    INTEGER NOT NULL,
-            total_batches   INTEGER DEFAULT 0,
-            embedding_dim   INTEGER DEFAULT 0,
-            batch_summaries TEXT DEFAULT '[]',
-            final_report    TEXT DEFAULT '',
-            structured_extraction TEXT DEFAULT ''
-        )
-    """)
-    try:
-        con.execute("ALTER TABLE documents ADD COLUMN structured_extraction TEXT DEFAULT ''")
-    except sqlite3.OperationalError:
-        pass
-    try:
-        con.execute("ALTER TABLE documents ADD COLUMN knowledge_graph TEXT DEFAULT ''")
-    except sqlite3.OperationalError:
-        pass
-    con.commit()
-    con.close()
+    init_database(DB_PATH)
 
 def save_to_db(filename, total_batches, total_chunks, batch_summaries, final_report):
     con = sqlite3.connect(DB_PATH)
@@ -140,57 +135,121 @@ def _is_pdf(file: UploadFile) -> bool:
     return bool(file.filename and file.filename.lower().endswith(".pdf"))
 
 
-# -------- UPLOAD & PROCESS PDF --------
+# -------- UPLOAD & PROCESS DOCUMENT (BACKWARD-COMPATIBLE + MULTI-FORMAT) --------
 @app.post("/upload")
-async def upload_pdf(file: UploadFile = File(...)):
-    if not _is_pdf(file):
-        return JSONResponse({"error": "Only .pdf files are supported."}, status_code=400)
+def upload_pdf(file: UploadFile = File(...)):
+    content = file.file.read()
+    validation = validate_upload_bytes(file.filename or "upload", content, DB_PATH)
+    if not validation.valid:
+        return JSONResponse({"error": validation.error}, status_code=400)
 
-    filename = os.path.basename(file.filename or "upload.pdf")
-    file_path = f"temp_{filename}"
-
-    try:
-        with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-
-        pages = extract_pages(file_path)
-        text = "\n".join(p["text"] for p in pages)
-
-        if len(text.strip()) < 20:
-            return {"error": "Text extraction failed (empty or unreadable PDF)"}
-
-        structured_chunks = chunk_pages(pages)
-        plain_chunks = [c["text"] for c in structured_chunks]
-        document_id = f"doc_{uuid.uuid4().hex[:12]}"
-        try:
-            chunk_count, dim = create_document_index(document_id, structured_chunks)
-        except Exception as e:
-            return {"error": "Failed to create vector index: " + str(e)}
-
-        save_document(
-            document_id=document_id,
-            filename=filename,
-            total_chunks=chunk_count,
-            embedding_dim=dim,
+    document_id, job_id, stored_path = create_pending_document(
+        DB_PATH, validation.filename, content, validation
+    )
+    result = run_ingestion_sync(document_id, job_id, stored_path, DB_PATH)
+    if result.get("status") == "Failed":
+        return JSONResponse(
+            {"error": result.get("error", "Document processing failed."), "document_id": document_id},
+            status_code=400,
         )
 
-        # Keep legacy global store updated for backward compatibility
-        reset_index()
-        try:
+    # Keep legacy global store updated for backward compatibility
+    _, doc_chunks = load_document_index(document_id)
+    plain_chunks = [c["text"] for c in (doc_chunks or [])]
+    reset_index()
+    try:
+        if plain_chunks:
             create_index(plain_chunks)
-        except Exception:
-            pass
+    except Exception:
+        pass
 
-        return {
+    return {
+        "document_id": document_id,
+        "filename": validation.filename,
+        "file_type": result.get("file_type", validation.file_type),
+        "file_size": validation.file_size,
+        "page_count": result.get("page_count", 0),
+        "text_length": result.get("text_length", 0),
+        "message": "Document processed successfully",
+        "chunks": result.get("chunks", 0),
+        "embedding_dim": result.get("embedding_dim", 0),
+        "is_duplicate": validation.is_duplicate,
+        "duplicate_of": validation.duplicate_of,
+    }
+
+
+@app.post("/documents/upload")
+def upload_documents(
+    files: list[UploadFile] = File(...),
+    collection_id: str | None = Form(None),
+    tags: str | None = Form(None),
+    category: str | None = Form(None),
+    description: str | None = Form(None),
+):
+    """Multi-file, multi-format upload with validation, duplicate detection, and background ingestion."""
+    if not files:
+        return JSONResponse({"error": "No files provided."}, status_code=400)
+
+    parsed_tags = [t.strip() for t in (tags or "").split(",") if t.strip()]
+    base_meta = {
+        "tags": parsed_tags,
+        "category": (category or "").strip(),
+        "notes": (description or "").strip(),
+        "workspace": "Default",
+    }
+
+    accepted = []
+    rejected = []
+
+    for upload_file in files:
+        content = upload_file.file.read()
+        validation = validate_upload_bytes(upload_file.filename or "upload", content, DB_PATH)
+        if not validation.valid:
+            rejected.append({
+                "filename": validation.filename,
+                "file_type": validation.file_type,
+                "file_size": validation.file_size,
+                "error": validation.error,
+            })
+            continue
+
+        document_id, job_id, stored_path = create_pending_document(
+            DB_PATH, validation.filename, content, validation, metadata=base_meta
+        )
+        if collection_id:
+            set_collection_document(DB_PATH, collection_id, document_id, attach=True)
+
+        ingestion_worker.enqueue(document_id, job_id, stored_path, DB_PATH)
+        accepted.append({
             "document_id": document_id,
-            "filename": filename,
-            "message": "Document processed successfully",
-            "chunks": chunk_count,
-            "embedding_dim": dim,
-        }
-    finally:
-        if os.path.exists(file_path):
-            os.remove(file_path)
+            "job_id": job_id,
+            "filename": validation.filename,
+            "file_type": validation.file_type,
+            "file_size": validation.file_size,
+            "status": "Uploaded",
+            "is_duplicate": validation.is_duplicate,
+            "duplicate_of": validation.duplicate_of,
+        })
+
+    if not accepted:
+        return JSONResponse(
+            {
+                "error": rejected[0]["error"] if len(rejected) == 1 else "All uploaded files failed validation.",
+                "accepted": [],
+                "rejected": rejected,
+                "supported_formats": list(get_supported_extensions()),
+            },
+            status_code=400,
+        )
+
+    return JSONResponse(
+        {
+            "accepted": accepted,
+            "rejected": rejected,
+            "supported_formats": list(get_supported_extensions()),
+        },
+        status_code=202,
+    )
 
 
 class MetadataUpdateRequest(BaseModel):
@@ -224,12 +283,65 @@ class CollectionDocRequest(BaseModel):
     document_id: str
 
 
+class CollectionUpdateRequest(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    workspace: str | None = None
+
+
+class ConversationCreateRequest(BaseModel):
+    title: str = "New Conversation"
+    scope_type: str = "single"
+    scope_document_ids: list[str] = []
+    scope_collection_id: str = ""
+
+
+class ConversationUpdateRequest(BaseModel):
+    title: str | None = None
+    scope_type: str | None = None
+    scope_document_ids: list[str] | None = None
+    scope_collection_id: str | None = None
+
+
+class ChatMessageRequest(BaseModel):
+    content: str
+    model: str | None = None
+    top_k: int = 6
+    stream: bool = False
+
+
+class RegenerateRequest(BaseModel):
+    model: str | None = None
+    top_k: int = 6
+
+
+class SystemConfigPatch(BaseModel):
+    low_ram_mode: bool | None = None
+    max_cached_doc_indexes: int | None = None
+
+
+class RetrievalSearchRequest(BaseModel):
+    query: str
+    document_id: str | None = None
+    document_ids: list[str] | None = None
+    collection_id: str | None = None
+    scope_type: str = "single"
+    top_k: int = 6
+    history: list[str] | None = None
+    hydrate_parents: bool = True
+
+
 # -------- DOCUMENT REGISTRY (LIST / METADATA / DEDUPE / MULTI-DOC / COLLECTIONS) --------
 @app.get("/documents")
 def list_documents():
     con = sqlite3.connect(DB_PATH)
     rows = con.execute(
-        "SELECT document_id, filename, created_at, total_chunks, total_batches, embedding_dim, final_report, metadata_json FROM documents ORDER BY created_at DESC"
+        """
+        SELECT document_id, filename, created_at, total_chunks, total_batches, embedding_dim,
+               final_report, metadata_json, file_type, file_size, page_count, text_length,
+               embedding_model, status, error_message, updated_at
+        FROM documents ORDER BY created_at DESC
+        """
     ).fetchall()
     links = con.execute("SELECT document_id, collection_id FROM collection_documents").fetchall()
     con.close()
@@ -252,6 +364,14 @@ def list_documents():
             "total_batches": r[4],
             "embedding_dim": r[5],
             "has_report": bool(r[6]),
+            "file_type": r[8] or "pdf",
+            "file_size": r[9] or 0,
+            "page_count": r[10] or 0,
+            "text_length": r[11] or 0,
+            "embedding_model": r[12] or config.embedding_model,
+            "status": r[13] or "Ready",
+            "error_message": r[14] or "",
+            "updated_at": r[15] or r[2],
             "metadata": {
                 "tags": meta.get("tags") or [],
                 "category": meta.get("category") or "",
@@ -295,6 +415,232 @@ def multi_search_endpoint(req: MultiSearchRequest):
         top_k=max(2, min(12, req.top_k)),
         previous_queries=req.history,
     )
+
+
+@app.post("/retrieval/search")
+def retrieval_search_endpoint(req: RetrievalSearchRequest):
+    if not req.query.strip():
+        return JSONResponse({"error": "Query is required."}, status_code=400)
+
+    doc_ids = req.document_ids or ([req.document_id] if req.document_id else None)
+    scope = req.scope_type
+    if req.collection_id:
+        scope = "collection"
+    elif doc_ids and len(doc_ids) > 1:
+        scope = "multiple"
+    elif doc_ids and len(doc_ids) == 1:
+        scope = "single"
+
+    cfg = RetrievalConfig(
+        top_k=max(1, min(15, req.top_k)),
+        hydrate_parents=req.hydrate_parents,
+    )
+    res = retrieval_engine.search(
+        DB_PATH,
+        query=req.query.strip(),
+        scope_type=scope,
+        document_ids=doc_ids,
+        collection_id=req.collection_id,
+        history=req.history,
+        cfg=cfg,
+    )
+    return {
+        "query": res.query,
+        "contextualized_query": res.contextualized_query,
+        "sub_queries": res.sub_queries,
+        "expanded_terms": res.expanded_terms,
+        "document_ids": res.document_ids,
+        "sufficient": res.sufficient,
+        "context_text": res.context_text,
+        "citations": res.citations,
+    }
+
+
+@app.post("/retrieval/multi-search")
+def retrieval_multi_search_endpoint(req: MultiSearchRequest):
+    if not req.document_ids or not req.query.strip():
+        return JSONResponse({"error": "Select at least one document and enter a query."}, status_code=400)
+    cfg = RetrievalConfig(top_k=max(1, min(15, req.top_k)))
+    res = retrieval_engine.search(
+        DB_PATH,
+        query=req.query.strip(),
+        scope_type="multiple",
+        document_ids=req.document_ids,
+        history=req.history,
+        cfg=cfg,
+    )
+    return {
+        "query": res.query,
+        "contextualized_query": res.contextualized_query,
+        "sub_queries": res.sub_queries,
+        "expanded_terms": res.expanded_terms,
+        "document_ids": res.document_ids,
+        "sufficient": res.sufficient,
+        "context_text": res.context_text,
+        "citations": res.citations,
+    }
+
+
+# -------- CONVERSATIONS & CHAT --------
+@app.post("/conversations")
+def create_conversation_endpoint(req: ConversationCreateRequest):
+    return create_conversation(
+        DB_PATH,
+        title=req.title,
+        scope_type=req.scope_type,
+        scope_document_ids=req.scope_document_ids,
+        scope_collection_id=req.scope_collection_id,
+    )
+
+
+@app.get("/conversations")
+def list_conversations_endpoint():
+    return {"conversations": list_conversations(DB_PATH)}
+
+
+@app.get("/conversations/{conversation_id}")
+def get_conversation_endpoint(conversation_id: str):
+    conv = get_conversation(DB_PATH, conversation_id)
+    if not conv:
+        return JSONResponse({"error": "Conversation not found."}, status_code=404)
+    msgs = list_messages(DB_PATH, conversation_id)
+    return {**conv, "messages": msgs}
+
+
+@app.patch("/conversations/{conversation_id}")
+def update_conversation_endpoint(conversation_id: str, req: ConversationUpdateRequest):
+    updated = update_conversation(
+        DB_PATH,
+        conversation_id,
+        title=req.title,
+        scope_type=req.scope_type,
+        scope_document_ids=req.scope_document_ids,
+        scope_collection_id=req.scope_collection_id,
+    )
+    if not updated:
+        return JSONResponse({"error": "Conversation not found."}, status_code=404)
+    return updated
+
+
+@app.delete("/conversations/{conversation_id}")
+def delete_conversation_endpoint(conversation_id: str):
+    if not delete_conversation(DB_PATH, conversation_id):
+        return JSONResponse({"error": "Conversation not found."}, status_code=404)
+    return {"message": "Conversation deleted", "conversation_id": conversation_id}
+
+
+@app.get("/conversations/{conversation_id}/messages")
+def get_conversation_messages_endpoint(conversation_id: str):
+    conv = get_conversation(DB_PATH, conversation_id)
+    if not conv:
+        return JSONResponse({"error": "Conversation not found."}, status_code=404)
+    return {"conversation_id": conversation_id, "messages": list_messages(DB_PATH, conversation_id)}
+
+
+@app.post("/conversations/{conversation_id}/messages")
+def post_conversation_message_endpoint(conversation_id: str, req: ChatMessageRequest):
+    if not req.content.strip():
+        return JSONResponse({"error": "Message content is required."}, status_code=400)
+    conv = get_conversation(DB_PATH, conversation_id)
+    if not conv:
+        return JSONResponse({"error": "Conversation not found."}, status_code=404)
+
+    if req.stream:
+        return StreamingResponse(
+            stream_conversation_turn(
+                DB_PATH,
+                conversation_id=conversation_id,
+                user_query=req.content,
+                model_name=req.model,
+                top_k=req.top_k,
+            ),
+            media_type="text/event-stream",
+        )
+
+    return answer_conversation_turn(
+        DB_PATH,
+        conversation_id=conversation_id,
+        user_query=req.content,
+        model_name=req.model,
+        top_k=req.top_k,
+    )
+
+
+@app.post("/conversations/{conversation_id}/regenerate")
+def regenerate_conversation_endpoint(conversation_id: str, req: RegenerateRequest | None = None):
+    conv = get_conversation(DB_PATH, conversation_id)
+    if not conv:
+        return JSONResponse({"error": "Conversation not found."}, status_code=404)
+    try:
+        return regenerate_last_turn(
+            DB_PATH,
+            conversation_id=conversation_id,
+            model_name=req.model if req else None,
+            top_k=req.top_k if req else 6,
+        )
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+@app.get("/settings/models")
+def list_ollama_models():
+    """Inspect locally available Ollama models without loading them into RAM."""
+    import requests as _req
+
+    models: list[str] = []
+    ollama_online = False
+    try:
+        r = _req.get(f"{config.ollama_base_url}/api/tags", timeout=3)
+        if r.ok:
+            ollama_online = True
+            models = [
+                m.get("name", "")
+                for m in r.json().get("models", [])
+                if m.get("name")
+            ]
+    except Exception:
+        pass
+    return {
+        "ollama_online": ollama_online,
+        "default_model": config.ollama_model,
+        "embedding_model": config.embedding_model,
+        "available_models": models,
+        "supported_formats": list(get_supported_extensions()),
+        "low_ram_mode": config.low_ram_mode,
+    }
+
+
+@app.get("/system/metrics")
+def system_metrics_endpoint():
+    """Return live process RSS, Windows RAM availability, cache stats, and loaded Ollama models."""
+    return get_system_metrics(low_ram_mode=config.low_ram_mode)
+
+
+@app.post("/system/free-memory")
+def system_free_memory_endpoint(unload_models: bool = True):
+    """Clear LRU index/embedding caches, run GC, and unload Ollama models from RAM."""
+    return free_system_memory(unload_models=unload_models)
+
+
+@app.post("/system/warmup")
+def system_warmup_endpoint(model: str | None = None):
+    """Pre-warm the active Ollama chat model to avoid cold-start latency."""
+    return warmup_ollama_model(model_name=model)
+
+
+@app.patch("/system/config")
+def system_config_patch_endpoint(req: SystemConfigPatch):
+    """Update runtime RAM profile without restarting the server."""
+    if req.low_ram_mode is not None:
+        object.__setattr__(config, "low_ram_mode", req.low_ram_mode)
+    if req.max_cached_doc_indexes is not None:
+        object.__setattr__(
+            config, "max_cached_doc_indexes", max(1, min(20, req.max_cached_doc_indexes))
+        )
+    return {
+        "low_ram_mode": config.low_ram_mode,
+        "max_cached_doc_indexes": config.max_cached_doc_indexes,
+    }
 
 
 @app.post("/documents/consolidated-report")
@@ -368,6 +714,28 @@ def create_collection_endpoint(req: CollectionCreateRequest):
     return create_collection(DB_PATH, req.name, req.description, req.workspace)
 
 
+@app.get("/collections/{collection_id}")
+def get_collection_endpoint(collection_id: str):
+    col = get_collection(DB_PATH, collection_id)
+    if not col:
+        return JSONResponse({"error": "Collection not found."}, status_code=404)
+    return col
+
+
+@app.patch("/collections/{collection_id}")
+def update_collection_endpoint(collection_id: str, req: CollectionUpdateRequest):
+    col = update_collection(
+        DB_PATH,
+        collection_id,
+        name=req.name,
+        description=req.description,
+        workspace=req.workspace,
+    )
+    if not col:
+        return JSONResponse({"error": "Collection not found."}, status_code=404)
+    return col
+
+
 @app.delete("/collections/{collection_id}")
 def delete_collection_endpoint(collection_id: str):
     if not delete_collection(DB_PATH, collection_id):
@@ -389,11 +757,33 @@ def remove_collection_doc_endpoint(collection_id: str, document_id: str):
     return {"collection_id": collection_id, "document_id": document_id, "attached": False}
 
 
+@app.get("/documents/{document_id}/status")
+def get_document_status_endpoint(document_id: str):
+    status_info = get_document_status(document_id, DB_PATH)
+    if not status_info:
+        return JSONResponse({"error": "Document not found."}, status_code=404)
+    return status_info
+
+
+@app.post("/documents/{document_id}/reprocess")
+def reprocess_document_endpoint(document_id: str):
+    ok, payload = schedule_reprocess(document_id, DB_PATH)
+    if not ok:
+        status_code = 404 if "not found" in payload.get("error", "").lower() else 400
+        return JSONResponse(payload, status_code=status_code)
+    return JSONResponse(payload, status_code=202)
+
+
 @app.get("/documents/{document_id}")
 def get_document_detail(document_id: str):
     con = sqlite3.connect(DB_PATH)
     row = con.execute(
-        "SELECT document_id, filename, created_at, total_chunks, total_batches, embedding_dim, batch_summaries, final_report FROM documents WHERE document_id=?",
+        """
+        SELECT document_id, filename, created_at, total_chunks, total_batches, embedding_dim,
+               batch_summaries, final_report, file_type, file_size, page_count, text_length,
+               embedding_model, status, error_message, updated_at, metadata_json
+        FROM documents WHERE document_id=?
+        """,
         (document_id,),
     ).fetchone()
     con.close()
@@ -401,6 +791,13 @@ def get_document_detail(document_id: str):
         return JSONResponse({"error": "Document not found."}, status_code=404)
 
     _, doc_chunks = load_document_index(document_id)
+    try:
+        meta = json.loads(row[16] or "{}")
+        if not isinstance(meta, dict):
+            meta = {}
+    except Exception:
+        meta = {}
+
     return {
         "document_id": row[0],
         "filename": row[1],
@@ -410,18 +807,66 @@ def get_document_detail(document_id: str):
         "embedding_dim": row[5],
         "batch_summaries": json.loads(row[6] or "[]"),
         "final_report": row[7] or "",
+        "file_type": row[8] or "pdf",
+        "file_size": row[9] or 0,
+        "page_count": row[10] or 0,
+        "text_length": row[11] or 0,
+        "embedding_model": row[12] or config.embedding_model,
+        "status": row[13] or "Ready",
+        "error_message": row[14] or "",
+        "updated_at": row[15] or row[2],
+        "metadata": meta,
         "chunks": doc_chunks or [],
+    }
+
+
+@app.get("/documents/{document_id}/preview")
+def get_document_preview(document_id: str, page: int | None = None):
+    """Return page/unit text for citation navigation and source preview."""
+    con = sqlite3.connect(DB_PATH)
+    row = con.execute(
+        "SELECT filename, file_type, page_count FROM documents WHERE document_id=?",
+        (document_id,),
+    ).fetchone()
+    con.close()
+    if not row:
+        return JSONResponse({"error": "Document not found."}, status_code=404)
+
+    _, doc_chunks = load_document_index(document_id)
+    chunks = doc_chunks or []
+    pages_map: dict[int, dict] = {}
+    for ch in chunks:
+        pg = int(ch.get("page", 1))
+        if page is not None and pg != page:
+            continue
+        entry = pages_map.setdefault(
+            pg,
+            {
+                "page": pg,
+                "unit_label": ch.get("unit_label") or f"Page {pg}",
+                "sections": [],
+                "text": "",
+            },
+        )
+        sec = ch.get("section", "General")
+        if sec and sec not in entry["sections"]:
+            entry["sections"].append(sec)
+        body = ch.get("parent_text") or ch.get("text", "")
+        if body and body not in entry["text"]:
+            entry["text"] = f"{entry['text']}\n\n{body}".strip() if entry["text"] else body
+
+    return {
+        "document_id": document_id,
+        "filename": row[0],
+        "file_type": row[1] or "pdf",
+        "page_count": row[2] or len(pages_map),
+        "pages": [pages_map[k] for k in sorted(pages_map.keys())],
     }
 
 
 @app.delete("/documents/{document_id}")
 def delete_document(document_id: str):
-    con = sqlite3.connect(DB_PATH)
-    cur = con.execute("DELETE FROM documents WHERE document_id=?", (document_id,))
-    con.commit()
-    con.close()
-    delete_document_files(document_id)
-    if cur.rowcount == 0:
+    if not delete_document_complete(document_id, DB_PATH):
         return JSONResponse({"error": "Document not found."}, status_code=404)
     return {"message": "Document deleted", "document_id": document_id}
 

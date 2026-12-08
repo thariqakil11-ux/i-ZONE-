@@ -1,3 +1,4 @@
+from collections import OrderedDict
 import difflib
 import json
 import math
@@ -8,15 +9,40 @@ import faiss
 import numpy as np
 import requests
 
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
-DATA_DIR = os.getenv("DATA_DIR", os.path.join(os.path.dirname(__file__), "data"))
+from config import config
+
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", config.ollama_base_url)
+DATA_DIR = os.getenv("DATA_DIR", config.data_dir)
 INDEX_DIR = os.path.join(DATA_DIR, "indexes")
 CHUNKS_DIR = os.path.join(DATA_DIR, "chunks")
 os.makedirs(INDEX_DIR, exist_ok=True)
 os.makedirs(CHUNKS_DIR, exist_ok=True)
 
 _session = requests.Session()
-_doc_index_cache = {}
+_doc_index_cache: OrderedDict[str, tuple] = OrderedDict()
+_query_embed_cache: OrderedDict[str, list[float]] = OrderedDict()
+
+
+def _cache_doc_index(document_id: str, doc_index, doc_chunks) -> None:
+    _doc_index_cache[document_id] = (doc_index, doc_chunks)
+    if isinstance(_doc_index_cache, OrderedDict):
+        _doc_index_cache.move_to_end(document_id)
+        max_items = 2 if config.low_ram_mode else max(1, config.max_cached_doc_indexes)
+        while len(_doc_index_cache) > max_items:
+            _doc_index_cache.popitem(last=False)
+
+
+def get_cache_stats() -> dict:
+    return {
+        "doc_indexes_cached": len(_doc_index_cache),
+        "max_doc_indexes": 2 if config.low_ram_mode else config.max_cached_doc_indexes,
+        "query_embeddings_cached": len(_query_embed_cache),
+    }
+
+
+def clear_all_caches() -> None:
+    _doc_index_cache.clear()
+    _query_embed_cache.clear()
 
 chunks_store = []
 index = None
@@ -350,16 +376,47 @@ def select_high_signal_chunks(chunks, max_chunks=24):
 
 # -------- OLLAMA EMBEDDINGS --------
 def get_embedding(text):
+    key = (text or "").strip()
+    if key in _query_embed_cache:
+        _query_embed_cache.move_to_end(key)
+        return _query_embed_cache[key]
     try:
+        keep_alive = 0 if config.low_ram_mode else config.ollama_embed_keep_alive
+        response = _session.post(
+            f"{OLLAMA_BASE_URL}/api/embed",
+            json={
+                "model": config.embedding_model,
+                "input": text,
+                "keep_alive": keep_alive,
+            },
+            timeout=30,
+        )
+        if response.ok:
+            embs = response.json().get("embeddings")
+            if embs and isinstance(embs, list):
+                vec = embs[0]
+                _query_embed_cache[key] = vec
+                _query_embed_cache.move_to_end(key)
+                while len(_query_embed_cache) > max(1, config.max_cached_query_embeddings):
+                    _query_embed_cache.popitem(last=False)
+                return vec
+
+        # Legacy Ollama fallback
         response = _session.post(
             f"{OLLAMA_BASE_URL}/api/embeddings",
             json={
-                "model": "nomic-embed-text",
-                "prompt": text
+                "model": config.embedding_model,
+                "prompt": text,
+                "keep_alive": keep_alive,
             },
-            timeout=30  # prevents hanging
+            timeout=30,
         )
-        return response.json()["embedding"]
+        vec = response.json()["embedding"]
+        _query_embed_cache[key] = vec
+        _query_embed_cache.move_to_end(key)
+        while len(_query_embed_cache) > max(1, config.max_cached_query_embeddings):
+            _query_embed_cache.popitem(last=False)
+        return vec
     except Exception as e:
         print(f"[ERROR] Embedding failed: {e}")
         return [0.0] * 768  # fallback
@@ -453,13 +510,21 @@ def create_document_index(document_id: str, chunks) -> tuple[int, int]:
     with open(_chunks_path(document_id), "w", encoding="utf-8") as f:
         json.dump(normalized_chunks, f, ensure_ascii=False)
 
-    _doc_index_cache[document_id] = (doc_index, normalized_chunks)
+    try:
+        from bm25_store import save_bm25_index
+        save_bm25_index(document_id, normalized_chunks)
+    except Exception as e:
+        print(f"[WARN] BM25 persistence failed for {document_id}: {e}")
+
+    _cache_doc_index(document_id, doc_index, normalized_chunks)
     return len(normalized_chunks), dimension
 
 
 def load_document_index(document_id: str):
-    """Load a document's FAISS index and chunks from cache or disk (survives restarts)."""
+    """Load a document's FAISS index and chunks from bounded LRU cache or disk."""
     if document_id in _doc_index_cache:
+        if isinstance(_doc_index_cache, OrderedDict):
+            _doc_index_cache.move_to_end(document_id)
         return _doc_index_cache[document_id]
 
     idx_path = _index_path(document_id)
@@ -475,7 +540,7 @@ def load_document_index(document_id: str):
         c if isinstance(c, dict) else {"chunk_index": idx + 1, "page": 1, "text": str(c)}
         for idx, c in enumerate(raw_chunks)
     ]
-    _doc_index_cache[document_id] = (doc_index, doc_chunks)
+    _cache_doc_index(document_id, doc_index, doc_chunks)
     return doc_index, doc_chunks
 
 
@@ -663,11 +728,16 @@ def search_document(document_id: str, query: str, top_k: int = 3) -> list[str]:
 
 
 def delete_document_files(document_id: str):
-    """Remove persisted FAISS index and chunks for a deleted document."""
+    """Remove persisted FAISS index, BM25 index, and chunks for a deleted document."""
     _doc_index_cache.pop(document_id, None)
     for path in (_index_path(document_id), _chunks_path(document_id)):
         if os.path.exists(path):
             os.remove(path)
+    try:
+        from bm25_store import delete_bm25_index
+        delete_bm25_index(document_id)
+    except Exception:
+        pass
 
 
 # -------- INTELLIGENT DOCUMENT COMPARISON --------
@@ -880,17 +950,19 @@ def get_model(task):
     return "gemma3:1b"
 
 
-def ask_ollama(prompt, model="gemma3:1b", num_predict=240, json_mode=False, num_ctx=1536):
+def ask_ollama(prompt, model="gemma3:1b", num_predict=240, json_mode=False, num_ctx=1536, keep_alive=None):
     try:
+        ka = keep_alive if keep_alive is not None else (0 if config.low_ram_mode else config.ollama_chat_keep_alive)
         payload = {
             "model": model,
             "prompt": prompt,
             "stream": False,
-            "keep_alive": "15s",
+            "keep_alive": ka,
             "options": {
                 "num_predict": num_predict,
                 "num_ctx": num_ctx,
-                "temperature": 0.0
+                "temperature": 0.0,
+                "repeat_penalty": 1.1,
             }
         }
         if json_mode:
